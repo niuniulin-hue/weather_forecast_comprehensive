@@ -22,11 +22,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 import sys
+import unicodedata
 
 # Configuration
 DEFAULT_LAT = 43.65  # Toronto
 DEFAULT_LON = -79.38
 TIMEZONE = "America/Toronto"
+TXT_BOX_INNER_WIDTH = 58
 
 
 def safe_print(message: str) -> None:
@@ -316,6 +318,202 @@ class WeatherReport:
             return "N/A ⚪ 未知"
         uv_level, uv_emoji, _ = self.get_uv_level(uv_index)
         return f"{self._format_value(uv_index, fmt_spec)} {uv_emoji} {uv_level}"
+
+    @staticmethod
+    def _char_display_width(char: str) -> int:
+        """Estimate monospace display width for text report alignment."""
+        if char in {"\u200d", "\ufe0e", "\ufe0f"}:
+            return 0
+        if unicodedata.combining(char):
+            return 0
+        if unicodedata.category(char).startswith("C"):
+            return 0
+        if unicodedata.east_asian_width(char) in {"W", "F"}:
+            return 2
+        if unicodedata.category(char) == "So" and ord(char) >= 0x2600:
+            return 2
+        return 1
+
+    @classmethod
+    def _display_width(cls, text: str) -> int:
+        """Return approximate monospace display width using spaces only."""
+        return sum(cls._char_display_width(char) for char in text.expandtabs(4))
+
+    @classmethod
+    def _wrap_text_to_display_width(cls, text: str, width: int) -> List[str]:
+        """Wrap text by approximate display width without using tabs."""
+        normalized = text.expandtabs(4)
+        if width <= 0:
+            return [normalized]
+
+        lines = []
+        current_chars = []
+        current_width = 0
+
+        for char in normalized:
+            if char == "\n":
+                lines.append("".join(current_chars).rstrip())
+                current_chars = []
+                current_width = 0
+                continue
+
+            char_width = cls._char_display_width(char)
+            if current_chars and current_width + char_width > width:
+                lines.append("".join(current_chars).rstrip())
+                current_chars = []
+                current_width = 0
+                if char == " ":
+                    continue
+
+            current_chars.append(char)
+            current_width += char_width
+
+        if current_chars or not lines:
+            lines.append("".join(current_chars).rstrip())
+
+        return lines
+
+    @classmethod
+    def _pad_text_to_display_width(cls, text: str, width: int, align: str = "left") -> str:
+        """Pad text to a fixed display width using spaces only."""
+        normalized = text.expandtabs(4)
+        pad = max(width - cls._display_width(normalized), 0)
+
+        if align == "center":
+            left_pad = pad // 2
+            right_pad = pad - left_pad
+            return f"{' ' * left_pad}{normalized}{' ' * right_pad}"
+        if align == "right":
+            return f"{' ' * pad}{normalized}"
+        return f"{normalized}{' ' * pad}"
+
+    @classmethod
+    def _box_top(cls) -> str:
+        return f"╔{'═' * TXT_BOX_INNER_WIDTH}╗"
+
+    @classmethod
+    def _box_header_separator(cls) -> str:
+        return f"╠{'═' * TXT_BOX_INNER_WIDTH}╣"
+
+    @classmethod
+    def _box_row_separator(cls) -> str:
+        return f"╟{'─' * TXT_BOX_INNER_WIDTH}╢"
+
+    @classmethod
+    def _box_bottom(cls) -> str:
+        return f"╚{'═' * TXT_BOX_INNER_WIDTH}╝"
+
+    @classmethod
+    def _box_line(cls, text: str = "", align: str = "left") -> str:
+        """Render a fixed-width text line with a left border and space padding only."""
+        return f"║{cls._pad_text_to_display_width(text, TXT_BOX_INNER_WIDTH, align)}"
+
+    @classmethod
+    def _box_paragraph(cls, text: str, prefix: str = "  ") -> List[str]:
+        """Wrap paragraph content for a box while keeping a consistent left prefix."""
+        available_width = max(TXT_BOX_INNER_WIDTH - cls._display_width(prefix), 1)
+        wrapped_lines = cls._wrap_text_to_display_width(text, available_width)
+        return [f"{prefix}{line}" for line in wrapped_lines]
+
+    def _render_box(self, title: str, body_lines: List[str], row_separators: List[int] | None = None) -> str:
+        """Render a full text report box with optional row separators."""
+        separators = set(row_separators or [])
+        lines = [self._box_top(), self._box_line(title, align="center"), self._box_header_separator()]
+
+        for index, line in enumerate(body_lines):
+            if index in separators:
+                lines.append(self._box_row_separator())
+            wrapped_lines = self._wrap_text_to_display_width(line, TXT_BOX_INNER_WIDTH)
+            for wrapped_line in wrapped_lines:
+                lines.append(self._box_line(wrapped_line))
+
+        lines.append(self._box_bottom())
+        return "\n" + "\n".join(lines) + "\n"
+
+    def generate_current_conditions(self) -> str:
+        """Generate current weather conditions report."""
+        current = self._build_current_conditions_data()
+        if not current:
+            return "❌ No current weather data available"
+
+        air_quality = current.get("air_quality", {})
+        pm2_5 = air_quality.get("pm2_5")
+        pm10 = air_quality.get("pm10")
+        pm_unit = self._get_air_quality_units().get("pm2_5") or self._get_air_quality_units().get("pm10") or "μg/m³"
+
+        return self._render_box(
+            "🌡️ 当前天气状况 (Current Conditions)",
+            [
+                f"  📍 位置：{self.lat:.2f}°, {self.lon:.2f}°",
+                f"  🕐 时间：{self._format_time_label(current.get('time'))} {TIMEZONE}",
+                f"  {current.get('weather_emoji', '❓')} 天气：{current.get('weather', '未知')} (代码：{self._format_value(current.get('weather_code'))})",
+                f"  🌡️ 温度：{self._format_value(current.get('temperature_c'), '.1f')}°C",
+                f"  🤔 体感温度：{self._format_value(current.get('apparent_temperature_c'), '.1f')}°C",
+                f"  💧 相对湿度：{self._format_value(current.get('relative_humidity_percent'))}%",
+                f"  💨 风速：{self._format_value(current.get('wind_speed_kmh'))} km/h",
+                f"  🌬️ 风向：{self._format_value(current.get('wind_direction_degrees'))}°",
+                f"  💨 阵风：{self._format_value(current.get('wind_gusts_kmh'))} km/h",
+                f"  ☁️ 云量：{self._format_value(current.get('cloud_cover_percent'))}%",
+                f"  🌧️ 降水：{self._format_value(current.get('precipitation_mm'))} mm",
+                f"  👁️ 能见度：{self._format_value(current.get('visibility_m'))} m",
+                f"  😷 空气质量：{self._format_value(air_quality.get('european_aqi'), '.0f')} {air_quality.get('aqi_emoji', '⚪')} {air_quality.get('aqi_level', '未知')}",
+                f"  🧪 PM2.5 / PM10：{self._format_value(pm2_5, '.1f')} / {self._format_value(pm10, '.1f')} {pm_unit}",
+                f"  🔽 露点：{self._format_value(current.get('dew_point_c'), '.1f')}°C",
+                f"  ☀️ UV 指数：{self._format_uv_value(current.get('uv_index'))}",
+                f"  🎯 气压：{self._format_value(current.get('pressure_hpa'))} hPa",
+                f"  {'☀️ 白天' if current.get('is_day') == 1 else '🌙 夜晚' if current.get('is_day') == 0 else '🕒 昼夜未知'}",
+            ],
+            row_separators=[2],
+        )
+
+    def generate_daily_forecast(self, days: int = 7) -> str:
+        """Generate daily forecast report."""
+        rows = self._build_daily_forecast_data(days)
+        if not rows:
+            return "❌ No daily forecast data available"
+
+        body_lines = []
+        row_separators = []
+        for row in rows:
+            row_separators.append(len(body_lines))
+            body_lines.extend([
+                f"  📆 {row['date']} ({str(row['weekday'])[:3]})",
+                f"  {row['weather_emoji']} {row['weather']}",
+                f"  🌡️ {self._format_value(row.get('temperature_min_c'), '.0f')}°C ~ {self._format_value(row.get('temperature_max_c'), '.0f')}°C {row.get('comfort', '数据不足')}",
+                f"  💧 降水：{self._format_value(row.get('precipitation_mm'), '.1f')}mm ({self._format_value(row.get('precipitation_probability_percent'))}%)",
+                f"  ☀️ 日出：{self._extract_clock_time(row.get('sunrise'))} | 日落：{self._extract_clock_time(row.get('sunset'))}",
+                f"  💨 最大风速：{self._format_value(row.get('wind_speed_max_kmh'))} km/h",
+                f"  ☀️ UV 指数：{self._format_uv_value(row.get('uv_index_max'))}",
+            ])
+
+        return self._render_box(
+            f"📅 {days} 天天气预报 ({days}-Day Forecast)",
+            body_lines,
+            row_separators=row_separators,
+        )
+
+    def generate_hourly_forecast(self, hours: int = 24) -> str:
+        """Generate hourly forecast for next 24 hours."""
+        rows = self._build_hourly_forecast_data(hours)
+        if not rows:
+            return "❌ No hourly forecast data available"
+
+        body_lines = ["  时间      温度   体感   降水%   风速   天气"]
+        row_separators = [1]
+        for row in rows:
+            body_lines.append(
+                f"  {row['clock_time']}   {self._format_value(row.get('temperature_c'), '5.0f'):>5}°  "
+                f"{self._format_value(row.get('apparent_temperature_c'), '5.0f'):>5}°  "
+                f"{self._format_value(row.get('precipitation_probability_percent'), '5.0f'):>5}%  "
+                f"{self._format_value(row.get('wind_speed_kmh'), '5.0f'):>5}  "
+                f"{row.get('weather_emoji', '❓')} {str(row.get('weather', '未知'))[:4]:<4}"
+            )
+
+        return self._render_box(
+            "⏰ 24 小时预报 (24-Hour Forecast)",
+            body_lines,
+            row_separators=row_separators,
+        )
 
     def _build_report_metadata(self, days: int, hours: int = 24) -> Dict[str, Any]:
         """Build metadata for structured report outputs."""
@@ -647,99 +845,6 @@ class WeatherReport:
 
         return recommendations
 
-    def generate_current_conditions(self) -> str:
-        """Generate current weather conditions report."""
-        current = self._build_current_conditions_data()
-        if not current:
-            return "❌ No current weather data available"
-
-        air_quality = current.get("air_quality", {})
-        pm2_5 = air_quality.get("pm2_5")
-        pm10 = air_quality.get("pm10")
-        pm_unit = self._get_air_quality_units().get("pm2_5") or self._get_air_quality_units().get("pm10") or "μg/m³"
-
-        report = f"""
-╔══════════════════════════════════════════════════════════╗
-║           🌡️ 当前天气状况 (Current Conditions)           ║
-╠══════════════════════════════════════════════════════════╣
-║  📍 位置：{self.lat:.2f}°, {self.lon:.2f}°
-║  🕐 时间：{self._format_time_label(current.get('time'))} {TIMEZONE}
-╟──────────────────────────────────────────────────────────╢
-║  {current.get('weather_emoji', '❓')} 天气：{current.get('weather', '未知')} (代码：{self._format_value(current.get('weather_code'))})
-║  🌡️ 温度：{self._format_value(current.get('temperature_c'), '.1f')}°C
-║  🤔 体感温度：{self._format_value(current.get('apparent_temperature_c'), '.1f')}°C
-║  💧 相对湿度：{self._format_value(current.get('relative_humidity_percent'))}%
-║  💨 风速：{self._format_value(current.get('wind_speed_kmh'))} km/h
-║  🌬️ 风向：{self._format_value(current.get('wind_direction_degrees'))}°
-║  💨 阵风：{self._format_value(current.get('wind_gusts_kmh'))} km/h
-║  ☁️ 云量：{self._format_value(current.get('cloud_cover_percent'))}%
-║  🌧️ 降水：{self._format_value(current.get('precipitation_mm'))} mm
-║  👁️ 能见度：{self._format_value(current.get('visibility_m'))} m
-║  😷 空气质量：{self._format_value(air_quality.get('european_aqi'), '.0f')} {air_quality.get('aqi_emoji', '⚪')} {air_quality.get('aqi_level', '未知')}
-║  🧪 PM2.5 / PM10：{self._format_value(pm2_5, '.1f')} / {self._format_value(pm10, '.1f')} {pm_unit}
-║  🔽 露点：{self._format_value(current.get('dew_point_c'), '.1f')}°C
-║  ☀️ UV 指数：{self._format_uv_value(current.get('uv_index'))}
-║  🎯 气压：{self._format_value(current.get('pressure_hpa'))} hPa
-║  {'☀️ 白天' if current.get('is_day') == 1 else '🌙 夜晚' if current.get('is_day') == 0 else '🕒 昼夜未知'}
-╚══════════════════════════════════════════════════════════╝
-"""
-        return report
-
-    def generate_daily_forecast(self, days: int = 7) -> str:
-        """Generate daily forecast report."""
-        rows = self._build_daily_forecast_data(days)
-        if not rows:
-            return "❌ No daily forecast data available"
-
-        report = "\n╔══════════════════════════════════════════════════════════╗\n"
-        report += f"║          📅 {days} 天天气预报 ({days}-Day Forecast)               ║\n"
-        report += "╠══════════════════════════════════════════════════════════╣\n"
-
-        for row in rows:
-            report += "╟──────────────────────────────────────────────────────────╢\n"
-            report += f"║  📆 {row['date']} ({str(row['weekday'])[:3]})\n"
-            report += f"║  {row['weather_emoji']} {row['weather']}\n"
-            report += (
-                f"║  🌡️ {self._format_value(row.get('temperature_min_c'), '.0f')}°C ~ "
-                f"{self._format_value(row.get('temperature_max_c'), '.0f')}°C {row.get('comfort', '数据不足')}\n"
-            )
-            report += (
-                f"║  💧 降水：{self._format_value(row.get('precipitation_mm'), '.1f')}mm "
-                f"({self._format_value(row.get('precipitation_probability_percent'))}%)\n"
-            )
-            report += (
-                f"║  ☀️ 日出：{self._extract_clock_time(row.get('sunrise'))} | "
-                f"日落：{self._extract_clock_time(row.get('sunset'))}\n"
-            )
-            report += f"║  💨 最大风速：{self._format_value(row.get('wind_speed_max_kmh'))} km/h\n"
-            report += f"║  ☀️ UV 指数：{self._format_uv_value(row.get('uv_index_max'))}\n"
-
-        report += "╚══════════════════════════════════════════════════════════╝\n"
-        return report
-
-    def generate_hourly_forecast(self, hours: int = 24) -> str:
-        """Generate hourly forecast for next 24 hours."""
-        rows = self._build_hourly_forecast_data(hours)
-        if not rows:
-            return "❌ No hourly forecast data available"
-
-        report = "\n╔══════════════════════════════════════════════════════════╗\n"
-        report += "║          ⏰ 24 小时预报 (24-Hour Forecast)              ║\n"
-        report += "╠══════════════════════════════════════════════════════════╣\n"
-        report += "║  时间      温度   体感   降水%   风速   天气        ║\n"
-        report += "╟──────────────────────────────────────────────────────────╢\n"
-
-        for row in rows:
-            report += (
-                f"║  {row['clock_time']}   {self._format_value(row.get('temperature_c'), '5.0f'):>5}°  "
-                f"{self._format_value(row.get('apparent_temperature_c'), '5.0f'):>5}°  "
-                f"{self._format_value(row.get('precipitation_probability_percent'), '5.0f'):>5}%  "
-                f"{self._format_value(row.get('wind_speed_kmh'), '5.0f'):>5}  "
-                f"{row.get('weather_emoji', '❓')} {str(row.get('weather', '未知'))[:4]:<4}  ║\n"
-            )
-
-        report += "╚══════════════════════════════════════════════════════════╝\n"
-        return report
 
     def generate_json_report(self, days: int = 7, hours: int = 24) -> Dict[str, Any]:
         """Generate a structured JSON report with metadata first."""
@@ -847,69 +952,52 @@ class WeatherReport:
         """Generate prominent warnings for severe or hazardous conditions."""
         warnings = self._build_warning_items()
 
-        report = "\n╔══════════════════════════════════════════════════════════╗\n"
-        report += "║            ⚠️ 重点预警 (Critical Alerts)               ║\n"
-        report += "╠══════════════════════════════════════════════════════════╣\n"
-
+        body_lines = []
         if warnings:
             for item in warnings:
-                report += f"║  {item:<56} ║\n"
+                body_lines.extend(self._box_paragraph(item))
         else:
-            report += "║  ✅ 当前无显著气象预警，请继续关注天气变化。           ║\n"
+            body_lines.extend(self._box_paragraph("✅ 当前无显著气象预警，请继续关注天气变化。"))
 
-        report += "╚══════════════════════════════════════════════════════════╝\n"
-        return report
+        return self._render_box("⚠️ 重点预警 (Critical Alerts)", body_lines)
 
     def generate_air_pollutant_breakdown(self) -> str:
         """Generate a pollutant-by-pollutant breakdown section."""
         pollutant_rows = self._build_pollutant_rows()
 
-        report = "\n╔══════════════════════════════════════════════════════════╗\n"
-        report += "║        🧪 污染物分项 (Air Pollutant Breakdown)         ║\n"
-        report += "╠══════════════════════════════════════════════════════════╣\n"
-
+        body_lines = []
         if pollutant_rows:
             for row in pollutant_rows:
-                report += (
-                    f"║  {row['emoji']} {row['label']:<8}：{self._format_value(row['value'], '.1f')} {row['unit']}".ljust(59)
-                    + "║\n"
+                body_lines.append(
+                    f"  {row['emoji']} {row['label']:<8}：{self._format_value(row['value'], '.1f')} {row['unit']}"
                 )
         else:
-            report += "║  ℹ️ 暂无可用污染物分项数据。                           ║\n"
+            body_lines.extend(self._box_paragraph("ℹ️ 暂无可用污染物分项数据。"))
 
-        report += "╚══════════════════════════════════════════════════════════╝\n"
-        return report
+        return self._render_box("🧪 污染物分项 (Air Pollutant Breakdown)", body_lines)
 
     def generate_sensitive_groups_advisory(self) -> str:
         """Generate a dedicated advisory for sensitive groups."""
         advisory_items = self._build_sensitive_groups_items()
 
-        report = "\n╔══════════════════════════════════════════════════════════╗\n"
-        report += "║        🫶 敏感人群提示 (Sensitive Groups Advice)       ║\n"
-        report += "╠══════════════════════════════════════════════════════════╣\n"
-
+        body_lines = []
         if advisory_items:
             for item in advisory_items:
-                report += f"║  {item:<56} ║\n"
+                body_lines.extend(self._box_paragraph(item))
         else:
-            report += "║  ✅ 当前对敏感人群影响较低，常规防护即可。             ║\n"
+            body_lines.extend(self._box_paragraph("✅ 当前对敏感人群影响较低，常规防护即可。"))
 
-        report += "╚══════════════════════════════════════════════════════════╝\n"
-        return report
+        return self._render_box("🫶 敏感人群提示 (Sensitive Groups Advice)", body_lines)
 
     def generate_recommendations(self) -> str:
         """Generate weather-based recommendations."""
         recommendations = self._build_recommendation_items()
 
-        report = "\n╔══════════════════════════════════════════════════════════╗\n"
-        report += "║          💡 天气建议 (Weather Recommendations)          ║\n"
-        report += "╠══════════════════════════════════════════════════════════╣\n"
-
+        body_lines = []
         for rec in recommendations:
-            report += f"║  {rec:<56} ║\n"
+            body_lines.extend(self._box_paragraph(rec))
 
-        report += "╚══════════════════════════════════════════════════════════╝\n"
-        return report
+        return self._render_box("💡 天气建议 (Weather Recommendations)", body_lines)
 
     def generate_full_report(self, days: int = 7) -> str:
         """Generate complete weather report."""
