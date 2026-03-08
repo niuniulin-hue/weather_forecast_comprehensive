@@ -529,5 +529,74 @@ class WeatherReportTests(unittest.TestCase):
             self.assertFalse((Path(tmpdir) / "weather_only_md.txt").exists())
             self.assertFalse((Path(tmpdir) / "weather_only_md.json").exists())
 
+    def test_generate_full_report_box_lines_use_spaces_without_trailing_right_border(self):
+        report = WeatherReport()
+        report.data = {
+            "current": {
+                "time": "2026-03-08T10:00",
+                "weather_code": 3,
+                "temperature_2m": 4.2,
+                "apparent_temperature": 1.0,
+                "relative_humidity_2m": 85,
+                "wind_speed_10m": 15,
+                "wind_direction_10m": 210,
+                "wind_gusts_10m": 28,
+                "cloud_cover": 100,
+                "precipitation": 0.0,
+                "visibility": 12000,
+                "dew_point_2m": 2.0,
+                "uv_index": 1.2,
+                "pressure_msl": 1012,
+                "is_day": 1,
+            },
+            "daily": {
+                "time": ["2026-03-08"],
+                "weather_code": [3],
+                "temperature_2m_max": [10],
+                "temperature_2m_min": [2],
+                "sunrise": ["2026-03-08T07:00"],
+                "sunset": ["2026-03-08T19:00"],
+            },
+            "hourly": {
+                "time": ["2026-03-08T10:00"],
+                "weather_code": [3],
+                "temperature_2m": [4],
+            },
+        }
+
+        full_report = report.generate_full_report(days=1)
+        box_content_lines = [line for line in full_report.splitlines() if line.startswith("║")]
+
+        self.assertTrue(box_content_lines)
+        self.assertNotIn("\t", full_report)
+        self.assertTrue(all(not line.endswith("║") for line in box_content_lines))
+
+    def test_generate_warnings_keeps_separator_content_and_bottom_on_separate_lines(self):
+        report = WeatherReport()
+        report.data = {
+            "current": {
+                "weather_code": 1,
+                "wind_speed_10m": 12,
+                "wind_gusts_10m": 18,
+                "pressure_msl": 1018,
+                "uv_index": 3.5,
+                "visibility": 12000,
+            },
+            "daily": {
+                "precipitation_probability_max": [15],
+                "precipitation_sum": [0.0],
+                "wind_speed_10m_max": [18],
+                "wind_gusts_10m_max": [24],
+                "uv_index_max": [4.0],
+            },
+        }
+
+        warnings = report.generate_warnings()
+        lines = warnings.splitlines()
+        header_index = lines.index("╠══════════════════════════════════════════════════════════╣")
+
+        self.assertEqual(lines[header_index + 1], "║  ✅ 当前无显著气象预警，请继续关注天气变化。             ")
+        self.assertEqual(lines[header_index + 2], "╚══════════════════════════════════════════════════════════╝")
+
 if __name__ == "__main__":
     unittest.main()
