@@ -1,9 +1,11 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import weather_forecast_comprehensive as weather_module
 from weather_forecast_comprehensive import WeatherReport
 
 
@@ -107,6 +109,7 @@ class WeatherReportTests(unittest.TestCase):
 
         self.assertIn("当前天气状况", full_report)
         self.assertIn("24 小时预报", full_report)
+        self.assertNotIn("天气预报 (Next", full_report)
         self.assertIn("N/A", full_report)
         self.assertIn("🧥 天气较冷：建议穿厚外套", full_report)
         self.assertLess(full_report.index("重点预警"), full_report.index("当前天气状况"))
@@ -114,6 +117,7 @@ class WeatherReportTests(unittest.TestCase):
     def test_generate_daily_forecast_handles_shorter_series(self):
         report = WeatherReport()
         report.data = {
+            "current": {"time": "2026-03-08T10:00"},
             "daily": {
                 "time": ["2026-03-08", "2026-03-09"],
                 "weather_code": [3],
@@ -126,9 +130,33 @@ class WeatherReportTests(unittest.TestCase):
 
         daily_report = report.generate_daily_forecast(days=2)
 
-        self.assertIn("2026-03-08", daily_report)
+        self.assertNotIn("2026-03-08", daily_report)
         self.assertIn("2026-03-09", daily_report)
         self.assertIn("N/A", daily_report)
+
+    def test_generate_daily_forecast_skips_today_and_days_one_returns_empty(self):
+        report = WeatherReport()
+        report.data = {
+            "current": {"time": "2026-03-08T10:00"},
+            "daily": {
+                "time": ["2026-03-08", "2026-03-09", "2026-03-10"],
+                "weather_code": [1, 2, 3],
+                "temperature_2m_max": [24, 25, 26],
+                "temperature_2m_min": [16, 17, 18],
+                "sunrise": ["2026-03-08T07:00", "2026-03-09T07:01", "2026-03-10T07:02"],
+                "sunset": ["2026-03-08T19:00", "2026-03-09T19:01", "2026-03-10T19:02"],
+                "precipitation_probability_max": [10, 20, 30],
+                "precipitation_sum": [0.0, 0.1, 0.2],
+                "wind_speed_10m_max": [20, 21, 22],
+                "uv_index_max": [7.0, 6.0, 5.0],
+            },
+        }
+
+        rows = report._build_daily_forecast_data(days=3)
+        one_day_report = report.generate_daily_forecast(days=1)
+
+        self.assertEqual([row["date"] for row in rows], ["2026-03-09", "2026-03-10"])
+        self.assertEqual(one_day_report, "")
 
     def test_get_uv_level_classifies_boundary_value(self):
         report = WeatherReport()
@@ -147,13 +175,13 @@ class WeatherReportTests(unittest.TestCase):
                 "uv_index": 7,
             },
             "daily": {
-                "time": ["2026-03-08"],
-                "weather_code": [1],
-                "temperature_2m_max": [24],
-                "temperature_2m_min": [16],
-                "sunrise": ["2026-03-08T07:00"],
-                "sunset": ["2026-03-08T19:00"],
-                "uv_index_max": [9],
+                "time": ["2026-03-08", "2026-03-09"],
+                "weather_code": [1, 1],
+                "temperature_2m_max": [24, 25],
+                "temperature_2m_min": [16, 17],
+                "sunrise": ["2026-03-08T07:00", "2026-03-09T07:01"],
+                "sunset": ["2026-03-08T19:00", "2026-03-09T19:01"],
+                "uv_index_max": [8, 9],
             },
             "hourly": {
                 "time": ["2026-03-08T10:00"],
@@ -162,7 +190,7 @@ class WeatherReportTests(unittest.TestCase):
             },
         }
 
-        full_report = report.generate_full_report(days=1)
+        full_report = report.generate_full_report(days=2)
 
         self.assertIn("☀️ UV 指数：7.0 🟠 高", full_report)
         self.assertIn("☀️ UV 指数：9.0 🔴 很高", full_report)
@@ -203,6 +231,7 @@ class WeatherReportTests(unittest.TestCase):
 
         current_report = report.generate_current_conditions()
 
+        self.assertIn("位置：43.65°, -79.38°, Toronto", current_report)
         self.assertIn("空气质量：73 🔴 较差", current_report)
         self.assertIn("PM2.5 / PM10：41.2 / 58.7 μg/m³", current_report)
 
@@ -408,11 +437,14 @@ class WeatherReportTests(unittest.TestCase):
         payload = report.generate_json_report(days=1)
 
         self.assertEqual(list(payload.keys())[0], "metadata")
-        self.assertEqual(payload["metadata"]["available_formats"], ["txt", "md", "json"])
+        self.assertEqual(payload["metadata"]["available_formats"], ["txt", "md", "json", "imsg"])
+        self.assertEqual(payload["metadata"]["location"]["city_name"], "Toronto")
+        self.assertEqual(payload["metadata"]["location"]["label"], "43.65, -79.38, Toronto")
         self.assertIn("critical_alerts", payload)
         self.assertIn("current_conditions", payload)
+        self.assertEqual(payload["daily_forecast"], [])
 
-    def test_generate_markdown_report_contains_expected_sections(self):
+    def test_generate_markdown_report_omits_daily_section_when_days_is_one(self):
         report = WeatherReport()
         report.data = {
             "current": {
@@ -422,12 +454,7 @@ class WeatherReportTests(unittest.TestCase):
                 "apparent_temperature": 21,
                 "relative_humidity_2m": 45,
                 "wind_speed_10m": 12,
-                "wind_direction_10m": 180,
-                "wind_gusts_10m": 18,
-                "cloud_cover": 10,
-                "precipitation": 0.0,
                 "visibility": 15000,
-                "dew_point_2m": 8,
                 "uv_index": 5.5,
                 "pressure_msl": 1015,
                 "is_day": 1,
@@ -452,18 +479,54 @@ class WeatherReportTests(unittest.TestCase):
                 "precipitation_probability": [0],
                 "wind_speed_10m": [12],
             },
-            "air_quality": {
-                "current": {"european_aqi": 25, "pm2_5": 4.7, "pm10": 4.8},
-                "current_units": {"pm2_5": "μg/m³", "pm10": "μg/m³"},
-            },
         }
 
         markdown = report.generate_markdown_report(days=1)
 
-        self.assertIn("# 综合天气预报", markdown)
-        self.assertIn("## Metadata", markdown)
-        self.assertIn("## 重点预警", markdown)
-        self.assertIn("## 当前天气状况", markdown)
+        self.assertIn("- 位置: 43.65, -79.38, Toronto", markdown)
+        self.assertNotIn("## 每日预报", markdown)
+        self.assertIn("## 24 小时预报", markdown)
+
+    def test_generate_imsg_report_includes_city_name_with_coordinates(self):
+        report = WeatherReport()
+        report.data = {
+            "current": {
+                "time": "2026-03-08T10:00",
+                "weather_code": 1,
+                "temperature_2m": 22,
+                "apparent_temperature": 21,
+                "relative_humidity_2m": 45,
+                "wind_speed_10m": 12,
+                "visibility": 15000,
+                "uv_index": 5.5,
+                "pressure_msl": 1015,
+                "is_day": 1,
+            },
+            "daily": {
+                "time": ["2026-03-08"],
+                "weather_code": [1],
+                "temperature_2m_max": [24],
+                "temperature_2m_min": [16],
+                "sunrise": ["2026-03-08T07:00"],
+                "sunset": ["2026-03-08T19:00"],
+                "precipitation_probability_max": [10],
+                "precipitation_sum": [0.0],
+                "wind_speed_10m_max": [20],
+                "uv_index_max": [7.0],
+            },
+            "hourly": {
+                "time": ["2026-03-08T10:00"],
+                "weather_code": [1],
+                "temperature_2m": [22],
+                "apparent_temperature": [21],
+                "precipitation_probability": [0],
+                "wind_speed_10m": [12],
+            },
+        }
+
+        imsg = report.generate_imsg_report(days=1)
+
+        self.assertIn("📍 43.65, -79.38, Toronto", imsg)
 
     def test_save_reports_supports_all_and_single_formats(self):
         report = WeatherReport()
@@ -517,7 +580,8 @@ class WeatherReportTests(unittest.TestCase):
             self.assertTrue((Path(tmpdir) / "weather_report.txt").exists())
             self.assertTrue((Path(tmpdir) / "weather_report.md").exists())
             self.assertTrue((Path(tmpdir) / "weather_report.json").exists())
-            self.assertEqual(set(written_all.keys()), {"txt", "md", "json"})
+            self.assertTrue((Path(tmpdir) / "weather_report.imsg").exists())
+            self.assertEqual(set(written_all.keys()), {"txt", "md", "json", "imsg"})
 
             json_payload = json.loads((Path(tmpdir) / "weather_report.json").read_text(encoding="utf-8"))
             self.assertEqual(list(json_payload.keys())[0], "metadata")
@@ -597,6 +661,123 @@ class WeatherReportTests(unittest.TestCase):
 
         self.assertEqual(lines[header_index + 1], "║  ✅ 当前无显著气象预警，请继续关注天气变化。             ")
         self.assertEqual(lines[header_index + 2], "╚══════════════════════════════════════════════════════════╝")
+
+    @patch("weather_forecast_comprehensive.requests.get")
+    def test_resolve_location_prefers_most_popular_match(self, mock_get):
+        mock_get.return_value = MockResponse(
+            {
+                "results": [
+                    {
+                        "name": "Springfield",
+                        "country": "United States",
+                        "country_code": "US",
+                        "latitude": 39.78,
+                        "longitude": -89.64,
+                        "timezone": "America/Chicago",
+                        "population": 114394,
+                        "feature_code": "PPLA",
+                    },
+                    {
+                        "name": "Springfield",
+                        "country": "United States",
+                        "country_code": "US",
+                        "latitude": 42.10,
+                        "longitude": -72.59,
+                        "timezone": "America/New_York",
+                        "population": 155929,
+                        "feature_code": "PPLA",
+                    },
+                ]
+            }
+        )
+        report = WeatherReport()
+
+        best_match = report.resolve_location("Springfield")
+
+        self.assertEqual(best_match["latitude"], 42.10)
+        self.assertEqual(report.lat, 42.10)
+        self.assertEqual(report.lon, -72.59)
+        self.assertEqual(report.city_name, "Springfield")
+        self.assertEqual(report.timezone, "America/New_York")
+
+    @patch("weather_forecast_comprehensive.requests.get")
+    def test_resolve_location_filters_by_country_name_or_code(self, mock_get):
+        mock_get.return_value = MockResponse(
+            {
+                "results": [
+                    {
+                        "name": "London",
+                        "country": "United Kingdom",
+                        "country_code": "GB",
+                        "latitude": 51.51,
+                        "longitude": -0.13,
+                        "timezone": "Europe/London",
+                        "population": 8961989,
+                        "feature_code": "PPLC",
+                    },
+                    {
+                        "name": "London",
+                        "country": "Canada",
+                        "country_code": "CA",
+                        "latitude": 42.98,
+                        "longitude": -81.25,
+                        "timezone": "America/Toronto",
+                        "population": 422324,
+                        "feature_code": "PPLA2",
+                    },
+                ]
+            }
+        )
+        report = WeatherReport()
+
+        best_match = report.resolve_location("London", "CA")
+
+        self.assertEqual(best_match["country_code"], "CA")
+        self.assertEqual(report.country_name, "Canada")
+        self.assertEqual(report.timezone, "America/Toronto")
+
+    @patch.object(sys, "argv", ["weather_forecast_comprehensive.py", "--city", "London", "--country", "CA", "--days", "1", "--quiet"])
+    @patch("weather_forecast_comprehensive.requests.get")
+    def test_main_supports_city_and_country_args(self, mock_get):
+        geocode_payload = {
+            "results": [
+                {
+                    "name": "London",
+                    "country": "Canada",
+                    "country_code": "CA",
+                    "latitude": 42.98,
+                    "longitude": -81.25,
+                    "timezone": "America/Toronto",
+                    "population": 422324,
+                    "feature_code": "PPLA2",
+                }
+            ]
+        }
+        forecast_payload = {
+            "timezone": "America/Toronto",
+            "current": {"time": "2026-03-08T10:00"},
+            "hourly": {"time": ["2026-03-08T10:00"]},
+            "daily": {"time": ["2026-03-08"]},
+        }
+        air_quality_payload = {
+            "current": {"time": "2026-03-08T10:00", "european_aqi": 20},
+            "current_units": {"european_aqi": ""},
+        }
+        mock_get.side_effect = [
+            MockResponse(geocode_payload),
+            MockResponse(forecast_payload),
+            MockResponse(air_quality_payload),
+        ]
+
+        weather_module.main()
+
+        geocode_call = mock_get.call_args_list[0]
+        forecast_call = mock_get.call_args_list[1]
+        self.assertEqual(geocode_call.kwargs["params"]["name"], "London")
+        self.assertEqual(forecast_call.kwargs["params"]["latitude"], 42.98)
+        self.assertEqual(forecast_call.kwargs["params"]["longitude"], -81.25)
+        self.assertEqual(forecast_call.kwargs["params"]["timezone"], "America/Toronto")
+
 
 if __name__ == "__main__":
     unittest.main()

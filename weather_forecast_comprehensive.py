@@ -29,6 +29,8 @@ DEFAULT_LAT = 43.65  # Toronto
 DEFAULT_LON = -79.38
 TIMEZONE = "America/Toronto"
 TXT_BOX_INNER_WIDTH = 58
+IMSG_LINE_WIDTH = 34
+IMSG_SEPARATOR = "------"
 
 
 def safe_print(message: str) -> None:
@@ -103,11 +105,16 @@ POLLUTANT_DISPLAY = (
 class WeatherReport:
     """Comprehensive weather forecast report generator."""
     
-    def __init__(self, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON):
+    def __init__(self, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON, city_name: str | None = None, country_name: str | None = None, country_code: str | None = None, timezone: str = TIMEZONE):
         self.lat = lat
         self.lon = lon
+        self.city_name = city_name
+        self.country_name = country_name
+        self.country_code = country_code
+        self.timezone = timezone
         self.base_url = "https://api.open-meteo.com/v1/forecast"
         self.air_quality_url = "https://air-quality-api.open-meteo.com/v1/air-quality"
+        self.geocoding_url = "https://geocoding-api.open-meteo.com/v1/search"
         self.data = None
 
     @staticmethod
@@ -145,13 +152,113 @@ class WeatherReport:
                 return index
         return 0
 
+    def _get_current_forecast_date(self) -> str | None:
+        """Infer the current forecast date from current or daily API payloads."""
+        if not self.data:
+            return None
+
+        current_time = self.data.get("current", {}).get("time")
+        if isinstance(current_time, str) and current_time:
+            return current_time.split("T", 1)[0]
+
+        daily_times = self.data.get("daily", {}).get("time", [])
+        if isinstance(daily_times, list) and daily_times:
+            first_day = daily_times[0]
+            if isinstance(first_day, str) and first_day:
+                return first_day.split("T", 1)[0]
+        return None
+
+    def _get_city_name(self) -> str:
+        """Infer a city name from resolved location data or timezone data."""
+        if self.city_name:
+            return self.city_name
+
+        timezone_name = None
+        if self.data:
+            timezone_name = self.data.get("timezone")
+        if not isinstance(timezone_name, str) or not timezone_name:
+            timezone_name = self.timezone or TIMEZONE
+
+        city_token = timezone_name.split("/")[-1] if "/" in timezone_name else timezone_name
+        return city_token.replace("_", " ")
+
+    def _format_location_label(self, degrees: bool = False) -> str:
+        """Format latitude/longitude with an appended city name."""
+        suffix = "°" if degrees else ""
+        city_name = self._get_city_name()
+        base = f"{self.lat:.2f}{suffix}, {self.lon:.2f}{suffix}"
+        return f"{base}, {city_name}" if city_name else base
+
+    @staticmethod
+    def _normalize_location_query(value: str | None) -> str:
+        return (value or "").strip().casefold()
+
+    def _country_matches(self, result: Dict[str, Any], country: str | None) -> bool:
+        if not country:
+            return True
+        normalized_country = self._normalize_location_query(country)
+        candidates = {
+            self._normalize_location_query(result.get("country")),
+            self._normalize_location_query(result.get("country_code")),
+        }
+        return normalized_country in candidates
+
+    @staticmethod
+    def _location_popularity_key(result: Dict[str, Any]) -> tuple:
+        population = result.get("population")
+        feature_code = str(result.get("feature_code") or "")
+        feature_priority = {
+            "PPLC": 4,
+            "PPLA": 3,
+            "PPLA2": 2,
+            "PPLA3": 1,
+        }
+        return (
+            population if isinstance(population, (int, float)) else -1,
+            feature_priority.get(feature_code, 0),
+        )
+
+    def resolve_location(self, city: str, country: str | None = None, count: int = 20) -> Dict[str, Any]:
+        """Resolve a city/country query to coordinates using Open-Meteo geocoding."""
+        city_query = (city or "").strip()
+        if not city_query:
+            raise ValueError("City name cannot be empty")
+
+        params = {
+            "name": city_query,
+            "count": max(count, 1),
+            "language": "en",
+            "format": "json",
+        }
+        try:
+            response = requests.get(self.geocoding_url, params=params, timeout=20)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise ValueError(f"Failed to resolve location: {e}") from e
+
+        results = response.json().get("results") or []
+        filtered_results = [result for result in results if self._country_matches(result, country)]
+
+        if not filtered_results:
+            country_suffix = f" in {country}" if country else ""
+            raise ValueError(f"No location matches found for {city_query}{country_suffix}")
+
+        best_match = max(filtered_results, key=self._location_popularity_key)
+        self.lat = best_match["latitude"]
+        self.lon = best_match["longitude"]
+        self.city_name = best_match.get("name") or city_query
+        self.country_name = best_match.get("country") or country
+        self.country_code = best_match.get("country_code")
+        self.timezone = best_match.get("timezone") or self.timezone or TIMEZONE
+        return best_match
+
     def _fetch_air_quality_data(self) -> Dict:
         """Fetch current air-quality data from Open-Meteo."""
         params = {
             "latitude": self.lat,
             "longitude": self.lon,
             "current": "european_aqi,pm2_5,pm10,carbon_monoxide,nitrogen_dioxide,ozone,sulphur_dioxide",
-            "timezone": TIMEZONE,
+            "timezone": self.timezone,
         }
         try:
             response = requests.get(self.air_quality_url, params=params, timeout=20)
@@ -226,7 +333,7 @@ class WeatherReport:
             "current": current_params,
             "hourly": hourly_params,
             "daily": daily_params,
-            "timezone": TIMEZONE,
+            "timezone": self.timezone,
             "forecast_days": days,
             "wind_speed_unit": "kmh",
             "precipitation_unit": "mm",
@@ -237,6 +344,9 @@ class WeatherReport:
             response = requests.get(self.base_url, params=params, timeout=30)
             response.raise_for_status()
             self.data = response.json()
+            api_timezone = self.data.get("timezone")
+            if isinstance(api_timezone, str) and api_timezone:
+                self.timezone = api_timezone
             air_quality_data = self._fetch_air_quality_data()
             if air_quality_data:
                 self.data["air_quality"] = air_quality_data
@@ -415,20 +525,67 @@ class WeatherReport:
         wrapped_lines = cls._wrap_text_to_display_width(text, available_width)
         return [f"{prefix}{line}" for line in wrapped_lines]
 
-    def _render_box(self, title: str, body_lines: List[str], row_separators: List[int] | None = None) -> str:
-        """Render a full text report box with optional row separators."""
-        separators = set(row_separators or [])
-        lines = [self._box_top(), self._box_line(title, align="center"), self._box_header_separator()]
+    @classmethod
+    def _render_imsg_section(cls, title: str, body_lines: List[str]) -> List[str]:
+        """Render a compact section for iMessage-style output."""
+        lines = [IMSG_SEPARATOR]
+        lines.extend(cls._wrap_text_to_display_width(title, IMSG_LINE_WIDTH))
+        lines.append(IMSG_SEPARATOR)
 
-        for index, line in enumerate(body_lines):
-            if index in separators:
-                lines.append(self._box_row_separator())
-            wrapped_lines = self._wrap_text_to_display_width(line, TXT_BOX_INNER_WIDTH)
-            for wrapped_line in wrapped_lines:
-                lines.append(self._box_line(wrapped_line))
+        if not body_lines:
+            return lines
 
-        lines.append(self._box_bottom())
-        return "\n" + "\n".join(lines) + "\n"
+        for body_line in body_lines:
+            if body_line == "":
+                lines.append("")
+                continue
+            lines.extend(cls._wrap_text_to_display_width(body_line, IMSG_LINE_WIDTH))
+
+        return lines
+
+    @classmethod
+    def _render_box(cls, title: str, body_lines: List[str], row_separators: List[int] | None = None) -> str:
+        """Render a section using the text box layout."""
+        row_separators = set(row_separators or [])
+        rendered = [
+            cls._box_top(),
+            cls._box_line(f"  {title}"),
+            cls._box_header_separator(),
+        ]
+
+        for index, body_line in enumerate(body_lines):
+            if index and index in row_separators:
+                rendered.append(cls._box_row_separator())
+
+            prefix = "" if body_line.startswith("  ") else "  "
+            for wrapped_line in cls._box_paragraph(body_line, prefix=prefix):
+                rendered.append(cls._box_line(wrapped_line))
+
+        rendered.append(cls._box_bottom())
+        return "\n".join(rendered) + "\n"
+
+    def generate_warnings(self) -> str:
+        """Generate the warning summary section."""
+        warning_items = self._build_warning_items() or ["✅ 当前无显著气象预警，请继续关注天气变化。"]
+        return self._render_box("⚠️ 重点预警 (Critical Alerts)", warning_items)
+
+    def generate_air_pollutant_breakdown(self) -> str:
+        """Generate the air pollutant breakdown section."""
+        rows = self._build_pollutant_rows()
+        body_lines = [
+            f"{row['emoji']} {row['label']}：{self._format_value(row['value'], '.1f')} {row['unit']}"
+            for row in rows
+        ] or ["ℹ️ 暂无可用污染物分项数据。"]
+        return self._render_box("🧪 污染物分项 (Air Pollutant Breakdown)", body_lines)
+
+    def generate_sensitive_groups_advisory(self) -> str:
+        """Generate the sensitive-groups advisory section."""
+        advisory_items = self._build_sensitive_groups_items() or ["✅ 当前对敏感人群影响较低，常规防护即可。"]
+        return self._render_box("🫶 敏感人群提示 (Sensitive Groups)", advisory_items)
+
+    def generate_recommendations(self) -> str:
+        """Generate the recommendations section."""
+        return self._render_box("💡 天气建议 (Recommendations)", self._build_recommendation_items())
 
     def generate_current_conditions(self) -> str:
         """Generate current weather conditions report."""
@@ -444,8 +601,8 @@ class WeatherReport:
         return self._render_box(
             "🌡️ 当前天气状况 (Current Conditions)",
             [
-                f"  📍 位置：{self.lat:.2f}°, {self.lon:.2f}°",
-                f"  🕐 时间：{self._format_time_label(current.get('time'))} {TIMEZONE}",
+                f"  📍 位置：{self._format_location_label(degrees=True)}",
+                f"  🕐 时间：{self._format_time_label(current.get('time'))} {self.timezone}",
                 f"  {current.get('weather_emoji', '❓')} 天气：{current.get('weather', '未知')} (代码：{self._format_value(current.get('weather_code'))})",
                 f"  🌡️ 温度：{self._format_value(current.get('temperature_c'), '.1f')}°C",
                 f"  🤔 体感温度：{self._format_value(current.get('apparent_temperature_c'), '.1f')}°C",
@@ -470,7 +627,7 @@ class WeatherReport:
         """Generate daily forecast report."""
         rows = self._build_daily_forecast_data(days)
         if not rows:
-            return "❌ No daily forecast data available"
+            return ""
 
         body_lines = []
         row_separators = []
@@ -486,8 +643,9 @@ class WeatherReport:
                 f"  ☀️ UV 指数：{self._format_uv_value(row.get('uv_index_max'))}",
             ])
 
+        future_days = len(rows)
         return self._render_box(
-            f"📅 {days} 天天气预报 ({days}-Day Forecast)",
+            f"📅 未来 {future_days} 天天气预报 (Next {future_days}-Day Forecast)",
             body_lines,
             row_separators=row_separators,
         )
@@ -520,14 +678,18 @@ class WeatherReport:
         return {
             "title": "Comprehensive Weather Forecast Report",
             "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "timezone": TIMEZONE,
+            "timezone": self.timezone,
             "location": {
                 "latitude": self.lat,
                 "longitude": self.lon,
+                "city_name": self._get_city_name(),
+                "country_name": self.country_name,
+                "country_code": self.country_code,
+                "label": self._format_location_label(),
             },
             "forecast_days": days,
             "forecast_hours": hours,
-            "available_formats": ["txt", "md", "json"],
+            "available_formats": ["txt", "md", "json", "imsg"],
             "data_sources": [
                 "Open-Meteo Forecast API",
                 "Open-Meteo Air Quality API",
@@ -706,9 +868,14 @@ class WeatherReport:
         if not time_entries:
             return []
 
+        current_forecast_date = self._get_current_forecast_date()
         rows = []
         for i in range(min(days, len(time_entries))):
             raw_date = time_entries[i]
+            normalized_date = raw_date.split("T", 1)[0] if isinstance(raw_date, str) else None
+            if current_forecast_date and normalized_date == current_forecast_date:
+                continue
+
             weather_code = self._get_series_value(daily, "weather_code", i)
             weather_desc, weather_emoji, _ = self.get_weather_description(weather_code)
             temp_max = self._get_series_value(daily, "temperature_2m_max", i)
@@ -880,7 +1047,7 @@ class WeatherReport:
             "## Metadata",
             f"- 生成时间: {metadata['generated_at']}",
             f"- 时区: {metadata['timezone']}",
-            f"- 位置: {metadata['location']['latitude']:.2f}, {metadata['location']['longitude']:.2f}",
+            f"- 位置: {metadata['location']['label']}",
             f"- 预报天数: {metadata['forecast_days']}",
             f"- 预报小时数: {metadata['forecast_hours']}",
             f"- 输出格式: {', '.join(metadata['available_formats'])}",
@@ -926,14 +1093,15 @@ class WeatherReport:
         else:
             lines.append("- 当前对敏感人群影响较低，常规防护即可。")
 
-        lines.extend(["", "## 每日预报", "| 日期 | 天气 | 温度 | 降水 | 风速 | UV |", "| --- | --- | --- | --- | --- | --- |"])
-        for row in daily_rows:
-            lines.append(
-                f"| {row['date']} | {row['weather_emoji']} {row['weather']} | "
-                f"{self._format_value(row['temperature_min_c'], '.0f')}°C ~ {self._format_value(row['temperature_max_c'], '.0f')}°C | "
-                f"{self._format_value(row['precipitation_mm'], '.1f')} mm ({self._format_value(row['precipitation_probability_percent'])}%) | "
-                f"{self._format_value(row['wind_speed_max_kmh'])} km/h | {self._format_uv_value(row['uv_index_max'])} |"
-            )
+        if daily_rows:
+            lines.extend(["", "## 每日预报", "| 日期 | 天气 | 温度 | 降水 | 风速 | UV |", "| --- | --- | --- | --- | --- | --- |"])
+            for row in daily_rows:
+                lines.append(
+                    f"| {row['date']} | {row['weather_emoji']} {row['weather']} | "
+                    f"{self._format_value(row['temperature_min_c'], '.0f')}°C ~ {self._format_value(row['temperature_max_c'], '.0f')}°C | "
+                    f"{self._format_value(row['precipitation_mm'], '.1f')} mm ({self._format_value(row['precipitation_probability_percent'])}%) | "
+                    f"{self._format_value(row['wind_speed_max_kmh'])} km/h | {self._format_uv_value(row['uv_index_max'])} |"
+                )
 
         lines.extend(["", "## 24 小时预报", "| 时间 | 温度 | 体感 | 降水概率 | 风速 | 天气 |", "| --- | --- | --- | --- | --- | --- |"])
         for row in hourly_rows:
@@ -948,56 +1116,84 @@ class WeatherReport:
         lines.extend(f"- {item}" for item in recommendations)
         return "\n".join(lines) + "\n"
 
-    def generate_warnings(self) -> str:
-        """Generate prominent warnings for severe or hazardous conditions."""
-        warnings = self._build_warning_items()
+    def generate_imsg_report(self, days: int = 7, hours: int = 24) -> str:
+        """Generate a mobile-friendly plain-text report for Apple iMessage sharing."""
+        payload = self.generate_json_report(days, hours)
+        metadata = payload["metadata"]
+        current = payload["current_conditions"]
+        warnings = payload["critical_alerts"]
+        pollutants = payload["air_pollutant_breakdown"]
+        sensitive = payload["sensitive_groups_advice"]
+        daily_rows = payload["daily_forecast"]
+        hourly_rows = payload["hourly_forecast"]
+        recommendations = payload["recommendations"]
 
-        body_lines = []
-        if warnings:
-            for item in warnings:
-                body_lines.extend(self._box_paragraph(item))
-        else:
-            body_lines.extend(self._box_paragraph("✅ 当前无显著气象预警，请继续关注天气变化。"))
+        air_quality = current.get("air_quality", {})
+        pm2_5 = air_quality.get("pm2_5")
+        pm10 = air_quality.get("pm10")
+        pm_unit = self._get_air_quality_units().get("pm2_5") or self._get_air_quality_units().get("pm10") or "μg/m³"
 
-        return self._render_box("⚠️ 重点预警 (Critical Alerts)", body_lines)
+        report_lines = [
+            "综合天气预报",
+            f"生成时间 {self._format_time_label(metadata['generated_at'], '%m-%d %H:%M', metadata['generated_at'])}",
+            f"坐标 {metadata['location']['label']}",
+        ]
 
-    def generate_air_pollutant_breakdown(self) -> str:
-        """Generate a pollutant-by-pollutant breakdown section."""
-        pollutant_rows = self._build_pollutant_rows()
+        report_lines.extend(self._render_imsg_section(
+            "⚠️ 重点预警",
+            warnings or ["✅ 当前无显著气象预警，请继续关注天气变化。"],
+        ))
 
-        body_lines = []
-        if pollutant_rows:
-            for row in pollutant_rows:
-                body_lines.append(
-                    f"  {row['emoji']} {row['label']:<8}：{self._format_value(row['value'], '.1f')} {row['unit']}"
+        current_lines = [
+            f"📍 {metadata['location']['label']}",
+            f"🕐 {self._format_time_label(current.get('time'), '%m-%d %H:%M', '未知时间')}",
+            f"{current.get('weather_emoji', '❓')} {current.get('weather', '未知')}",
+            f"🌡️ {self._format_value(current.get('temperature_c'), '.1f')}°C  体感 {self._format_value(current.get('apparent_temperature_c'), '.1f')}°C",
+            f"💧 湿度 {self._format_value(current.get('relative_humidity_percent'))}%  💨 {self._format_value(current.get('wind_speed_kmh'))} km/h",
+            f"☁️ 云量 {self._format_value(current.get('cloud_cover_percent'))}%  👁️ {self._format_value(current.get('visibility_m'))} m",
+            f"😷 AQI {self._format_value(air_quality.get('european_aqi'), '.0f')} {air_quality.get('aqi_emoji', '⚪')} {air_quality.get('aqi_level', '未知')}",
+            f"🧪 PM2.5/PM10 {self._format_value(pm2_5, '.1f')}/{self._format_value(pm10, '.1f')} {pm_unit}",
+            f"☀️ UV {self._format_uv_value(current.get('uv_index'))}",
+            f"🎯 {self._format_value(current.get('pressure_hpa'))} hPa",
+        ] if current else ["暂无当前天气数据。"]
+        report_lines.extend(self._render_imsg_section("🌡️ 当前天气", current_lines))
+
+        pollutant_lines = [
+            f"{row['emoji']} {row['label']} {self._format_value(row['value'], '.1f')} {row['unit']}"
+            for row in pollutants
+        ] or ["ℹ️ 暂无可用污染物分项数据。"]
+        report_lines.extend(self._render_imsg_section("🧪 污染物分项", pollutant_lines))
+
+        report_lines.extend(self._render_imsg_section(
+            "🫶 敏感人群提示",
+            sensitive or ["✅ 当前对敏感人群影响较低，常规防护即可。"],
+        ))
+
+        if daily_rows:
+            daily_lines = []
+            for index, row in enumerate(daily_rows):
+                if index:
+                    daily_lines.append("")
+                daily_lines.extend([
+                    f"📆 {row['date']} ({str(row['weekday'])[:3]})",
+                    f"{row['weather_emoji']} {row['weather']} {self._format_value(row.get('temperature_min_c'), '.0f')}~{self._format_value(row.get('temperature_max_c'), '.0f')}°C {row.get('comfort', '数据不足')}",
+                    f"☔ {self._format_value(row.get('precipitation_mm'), '.1f')} mm ({self._format_value(row.get('precipitation_probability_percent'))}%)  💨 {self._format_value(row.get('wind_speed_max_kmh'))} km/h",
+                    f"☀️ {self._extract_clock_time(row.get('sunrise'))}-{self._extract_clock_time(row.get('sunset'))}  UV {self._format_uv_value(row.get('uv_index_max'))}",
+                ])
+            report_lines.extend(self._render_imsg_section(f"📅 未来 {len(daily_rows)} 天预报", daily_lines))
+
+        hourly_lines = []
+        if hourly_rows:
+            for row in hourly_rows:
+                hourly_lines.append(
+                    f"{row['clock_time']} {row.get('weather_emoji', '❓')} {str(row.get('weather', '未知'))[:4]} {self._format_value(row.get('temperature_c'), '.0f')}°/{self._format_value(row.get('apparent_temperature_c'), '.0f')}° {self._format_value(row.get('precipitation_probability_percent'))}% {self._format_value(row.get('wind_speed_kmh'))}km/h"
                 )
         else:
-            body_lines.extend(self._box_paragraph("ℹ️ 暂无可用污染物分项数据。"))
+            hourly_lines.append("暂无逐小时预报数据。")
+        report_lines.extend(self._render_imsg_section(f"⏰ {hours} 小时预报", hourly_lines))
 
-        return self._render_box("🧪 污染物分项 (Air Pollutant Breakdown)", body_lines)
-
-    def generate_sensitive_groups_advisory(self) -> str:
-        """Generate a dedicated advisory for sensitive groups."""
-        advisory_items = self._build_sensitive_groups_items()
-
-        body_lines = []
-        if advisory_items:
-            for item in advisory_items:
-                body_lines.extend(self._box_paragraph(item))
-        else:
-            body_lines.extend(self._box_paragraph("✅ 当前对敏感人群影响较低，常规防护即可。"))
-
-        return self._render_box("🫶 敏感人群提示 (Sensitive Groups Advice)", body_lines)
-
-    def generate_recommendations(self) -> str:
-        """Generate weather-based recommendations."""
-        recommendations = self._build_recommendation_items()
-
-        body_lines = []
-        for rec in recommendations:
-            body_lines.extend(self._box_paragraph(rec))
-
-        return self._render_box("💡 天气建议 (Weather Recommendations)", body_lines)
+        report_lines.extend(self._render_imsg_section("💡 天气建议", recommendations))
+        return "\n".join(report_lines) + "\n"
 
     def generate_full_report(self, days: int = 7) -> str:
         """Generate complete weather report."""
@@ -1022,11 +1218,12 @@ class WeatherReport:
         """Resolve output file paths for one or all report formats."""
         base_path = Path(output)
         if report_format == "all":
-            stem = base_path.with_suffix("") if base_path.suffix.lower() in {".txt", ".md", ".json"} else base_path
+            stem = base_path.with_suffix("") if base_path.suffix.lower() in {".txt", ".md", ".json", ".imsg"} else base_path
             return {
                 "txt": stem.with_suffix(".txt"),
                 "md": stem.with_suffix(".md"),
                 "json": stem.with_suffix(".json"),
+                "imsg": stem.with_suffix(".imsg"),
             }
 
         target = base_path if base_path.suffix.lower() == f".{report_format}" else base_path.with_suffix(f".{report_format}")
@@ -1060,6 +1257,10 @@ class WeatherReport:
                 content = self.generate_json_report(days)
                 with open(path, 'w', encoding='utf-8') as f:
                     json.dump(content, f, indent=2, ensure_ascii=False)
+            elif fmt == "imsg":
+                content = self.generate_imsg_report(days)
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(content)
             written[fmt] = str(path)
 
         if written:
@@ -1077,24 +1278,40 @@ def main():
     import argparse
     
     parser = argparse.ArgumentParser(description="Comprehensive Weather Forecast Report")
-    parser.add_argument("--lat", type=float, default=DEFAULT_LAT, help="Latitude")
-    parser.add_argument("--lon", type=float, default=DEFAULT_LON, help="Longitude")
+    parser.add_argument("--lat", type=float, help="Latitude")
+    parser.add_argument("--lon", type=float, help="Longitude")
+    parser.add_argument("--city", type=str, help="City name for geocoding lookup")
+    parser.add_argument("--country", type=str, help="Country name or ISO country code for geocoding lookup")
     parser.add_argument("--days", type=int, default=7, help="Forecast days (1-16)")
     parser.add_argument("--json", type=str, help="Save raw data to JSON file")
     parser.add_argument("--output", type=str, help="Save report file or base name")
-    parser.add_argument("--format", choices=["all", "txt", "md", "json"], default="all", help="Report output format when used with --output")
+    parser.add_argument("--format", choices=["all", "txt", "md", "json", "imsg"], default="all", help="Report output format when used with --output")
     parser.add_argument("--quiet", action="store_true", help="Only save files, no console output")
     
     args = parser.parse_args()
 
     if not 1 <= args.days <= 16:
         parser.error("--days must be between 1 and 16")
-    if not -90 <= args.lat <= 90:
-        parser.error("--lat must be between -90 and 90")
-    if not -180 <= args.lon <= 180:
-        parser.error("--lon must be between -180 and 180")
+    if args.country and not args.city:
+        parser.error("--country requires --city")
+    if args.city and (args.lat is not None or args.lon is not None):
+        parser.error("--city/--country cannot be combined with --lat/--lon")
 
-    weather = WeatherReport(args.lat, args.lon)
+    if args.city:
+        weather = WeatherReport()
+        try:
+            weather.resolve_location(args.city, args.country)
+        except ValueError as e:
+            parser.error(str(e))
+    else:
+        lat = DEFAULT_LAT if args.lat is None else args.lat
+        lon = DEFAULT_LON if args.lon is None else args.lon
+        if not -90 <= lat <= 90:
+            parser.error("--lat must be between -90 and 90")
+        if not -180 <= lon <= 180:
+            parser.error("--lon must be between -180 and 180")
+        weather = WeatherReport(lat, lon)
+
     weather.fetch_data(args.days)
     
     if args.json:
